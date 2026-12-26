@@ -166,6 +166,104 @@ test('post detail returns canonical identity, content, media, and metrics', () =
   assert.equal(detail.metrics.views, 1906);
 });
 
+// A post from the builds without data-testid, reduced to what the reader uses.
+function unlabeledFixture(id, { username = 'Fixture_Author', suffix = '', quote = false, replyTo = '', verified = true, sourceBadge = false } = {}) {
+  const link = (href, text = '') => new FakeNode({ href: `https://x.com/${href}`, text });
+  const avatarLink = link(username);
+  const avatar = new FakeNode({ attributes: { alt: `@${username}` } });
+  avatar.closest = () => avatarLink;
+  const reposter = link('someone_reposting', 'Someone reposted');
+  const source = link('video_source/status/99');
+  const status = link(`${username}/status/${id}${suffix}`, 'Dec 17');
+  const name = link(username, 'Fixture Author');
+  const handle = link(username, `@${username}`);
+  const composerAvatar = link('signed_in_user');
+  composerAvatar.parentElement = new FakeNode({ text: `Replying to @${username}\nReply` });
+  const target = replyTo ? link(replyTo, `@${replyTo}`) : null;
+  if (target) target.parentElement = new FakeNode({ text: `Replying to\n@${replyTo}` });
+  const badge = new FakeNode({ attributes: { 'aria-label': 'Verified account' } });
+  badge.closest = () => null;
+  const otherBadge = new FakeNode({ attributes: { 'aria-label': 'Verified account' } });
+  otherBadge.closest = () => source;
+  const photo = (n) => new FakeNode({ src: `https://pbs.twimg.com/media/${n}.jpg` });
+  const body = new FakeNode({ text: 'Unlabeled post' });
+  const card = new FakeNode({ text: 'Quoted Author\nQuoted text', attributes: { role: 'link' } });
+  const nested = new FakeNode();
+  nested.closest = () => card;
+  const quoted = [link('quoted/status/7/photo/1'), photo('quoted'), new FakeNode({ text: 'Quoted text' })];
+  for (const node of [nested, ...quoted]) node.parentElement = card;
+  const [quotedLink, quotedPhoto, quotedBody] = quote ? quoted : [];
+  const some = (...nodes) => nodes.filter(Boolean);
+  const label = (text) => new FakeNode({ attributes: { 'aria-label': text } });
+  return new FakeNode({
+    selectors: {
+      article: some(quote && nested),
+      'a[href] img[alt^="@"]': [avatar],
+      'a[href]': some(reposter, avatarLink, name, handle, target, composerAvatar, status, quotedLink),
+      'a[href*="/status/"]': some(quotedLink, source, status),
+      'span[role="button"] svg[aria-label]': some(verified && badge, sourceBadge && otherBadge),
+      '[dir="auto"][lang]': some(quotedBody, body),
+      'a[href*="/photo/"] img[src]': some(quotedPhoto, photo('one'), photo('two')),
+      'button[aria-label]': [label('77 Replies. Reply'), label('0 reposts. Repost'), label('Bookmark'), label('Sort replies: Relevant')],
+      '[role="group"][aria-label]': [label('Video'), label('77 replies, 6,190 likes, 1404101 views')],
+    },
+  });
+}
+
+function openPost(id, articles, username = 'Fixture_Author') {
+  return loadScripts({
+    href: `https://x.com/${username}/status/${id}`, pathname: `/${username}/status/${id}`, articles,
+  });
+}
+
+test('posts without data-testid are read from their links and attributes', () => {
+  const id = '2133591486788706469';
+  const scripts = openPost(id, [unlabeledFixture(id)]);
+  const detail = scripts.postDetail();
+
+  assert.equal(detail.ok, true);
+  assert.equal(detail.id, id);
+  assert.equal(detail.author.username, 'fixture_author');
+  assert.equal(detail.author.display_name, 'Fixture Author');
+  assert.equal(detail.author.verified, true);
+  assert.equal(detail.text, 'Unlabeled post');
+  assert.equal(detail.published_at, '2026-12-17T15:53:45.320Z');
+  assert.deepEqual(Array.from(detail.media, (item) => item.url), ['https://pbs.twimg.com/media/one.jpg', 'https://pbs.twimg.com/media/two.jpg']);
+  assert.deepEqual({ ...detail.metrics }, { replies: 77, reposts: 0, likes: 6190, bookmarks: null, views: 1404101 });
+  assert.equal(detail.is_reply, false);
+  assert.equal(scripts.postOpenState({ id }).ok, true);
+});
+
+test('unlabeled posts keep the quoted post apart', () => {
+  const id = '2135828725987987575';
+  const detail = openPost(id, [unlabeledFixture(id, { quote: true })]).postDetail();
+
+  assert.equal(detail.id, id);
+  assert.equal(detail.text, 'Unlabeled post');
+  assert.equal(detail.media.length, 2);
+  assert.equal(detail.quoted_post, 'Quoted Author\nQuoted text');
+});
+
+test('an edited unlabeled post is identified by its history link', () => {
+  const id = '2136389810126549278';
+  assert.equal(openPost(id, [unlabeledFixture(id, { suffix: '/history' })]).postDetail().id, id);
+});
+
+test('unlabeled replies are told by their label, or by the posts above an open one', () => {
+  const id = '2136898784609382501';
+  const [listed] = loadScripts({
+    href: 'https://x.com/search?q=fixture&f=live', pathname: '/search', articles: [unlabeledFixture(id, { replyTo: 'openai' })],
+  }).searchResults({ limit: 5 });
+  assert.equal(listed.is_reply, true);
+  assert.equal(openPost(id, [unlabeledFixture('2136898784609382000'), unlabeledFixture(id)]).postDetail().is_reply, true);
+});
+
+test('the badge of a reused video does not verify the author of the post', () => {
+  const id = '2136833773660508582';
+  const detail = openPost(id, [unlabeledFixture(id, { verified: false, sourceBadge: true })]).postDetail();
+  assert.equal(detail.author.verified, false);
+});
+
 test('post-open state requires hydrated author, timestamp, and root content', () => {
   const hydrated = tweetFixture('1234567890');
   const hydratedScripts = loadScripts({

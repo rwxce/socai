@@ -71,8 +71,18 @@
     return points.find((point) => hitOwned(node, point)) || null;
   }
 
+  const REPLY_LABEL = '(?:replying\\s+to|in\\s+reply\\s+to|en\\s+respuesta\\s+a|respondendo\\s+a|r[ée]ponse\\s+[àa]|antwort\\s+an|in\\s+risposta\\s+a|返信先|正在回复|回覆|回复|答复|回应)';
+
   function replyTargets(article) {
     if (!article || !article.querySelectorAll) return [];
+    if (unlabeled(article)) {
+      // The label and its @handle links share a row. The reply composer has
+      // the same label, but its handle is not a link.
+      const row = ownNodes(article, 'a[href]').filter((link) => cleanText(link, 100).startsWith('@'))
+        .map((link) => link.parentElement)
+        .find((node) => new RegExp(`^${REPLY_LABEL}`, 'i').test(cleanText(node, 500)));
+      return Array.from(cleanText(row, 500).matchAll(/@([A-Za-z0-9_]{1,15})/g), (match) => match[1].toLowerCase());
+    }
     const postBody = article.querySelector('[data-testid="tweetText"]');
     const quotedPost = article.querySelector('[data-testid="quoteTweet"]');
     const contentRoots = [postBody, quotedPost].filter(Boolean);
@@ -82,7 +92,7 @@
       .map((node) => cleanText(node, 500))
       .filter(Boolean)
       .join('\n');
-    const labels = /(?:replying\s+to|in\s+reply\s+to|en\s+respuesta\s+a|respondendo\s+a|r[ée]ponse\s+[àa]|antwort\s+an|in\s+risposta\s+a|返信先|正在回复|回覆|回复|答复|回应)\s*[:：]?\s*@([A-Za-z0-9_]{1,15})/ig;
+    const labels = new RegExp(`${REPLY_LABEL}\\s*[:：]?\\s*@([A-Za-z0-9_]{1,15})`, 'ig');
     return Array.from(raw.matchAll(labels), (match) => match[1].toLowerCase());
   }
 
@@ -94,6 +104,9 @@
       const username = profileUsername(link.href || link.getAttribute('href'));
       if (username) return username;
     }
+    const unlabeledProfile = Array.from(document.querySelectorAll('nav a[aria-label="Profile"][href], header a[aria-label="Profile"][href]'))
+      .map((link) => profileUsername(linkUrl(link))).find(Boolean);
+    if (unlabeledProfile) return unlabeledProfile;
     const switcher = firstVisible(document, ['[data-testid="SideNav_AccountSwitcher_Button"]']);
     const handle = cleanText(switcher, 1000).match(/@([A-Za-z0-9_]{1,15})/);
     return handle ? handle[1].toLowerCase() : '';
@@ -243,11 +256,102 @@
   function tweetArticles(root) {
     const scope = root || document;
     return Array.from(scope.querySelectorAll('article[data-testid="tweet"], article'))
-      .filter((article) => article.querySelector('a[href*="/status/"]'));
+      .filter((article) => article.querySelector('a[href*="/status/"]')
+        // Newer X builds render a quoted post as an article inside the post.
+        && !article.parentElement?.closest?.('article'));
+  }
+
+  // Since December 2026 some X builds ship posts without any data-testid. These
+  // helpers read such a post from its links and semantic attributes instead.
+  function unlabeled(article) {
+    return !!article && article.getAttribute('data-testid') !== 'tweet'
+      && !article.querySelector('[data-testid="User-Name"]');
+  }
+
+  function quotedCard(article) {
+    const nested = article.querySelector('article');
+    return nested && (nested.closest?.('[role="link"]') || nested);
+  }
+
+  // Nodes of the post itself, never those of the post it quotes.
+  function ownNodes(article, selector) {
+    const quote = quotedCard(article);
+    return Array.from(article.querySelectorAll(selector)).filter((node) => !quote || !quote.contains(node));
+  }
+
+  function linkUrl(link) { return link.href || link.getAttribute('href'); }
+
+  function unlabeledIdentity(article) {
+    // The avatar names the author; a "reposted by" link can come before it.
+    const avatar = ownNodes(article, 'a[href] img[alt^="@"]')[0];
+    const avatarLink = avatar && avatar.closest?.('a[href]');
+    const author = avatarLink && profileUsername(linkUrl(avatarLink))
+      || ownNodes(article, 'a[href]').map((link) => profileUsername(linkUrl(link))).find(Boolean);
+    if (!author) return null;
+    // Skip links to other authors' posts, such as a reused video's source.
+    const own = ownNodes(article, 'a[href*="/status/"]')
+      .map((link) => ({ url: linkUrl(link), identity: mediaIdentity(linkUrl(link)) }))
+      .filter((entry) => entry.identity && entry.identity.username === author);
+    const match = own.find((entry) => /\/analytics$/.test(entry.url)) || own[0];
+    return match ? { username: author, id: match.identity.id } : null;
+  }
+
+  // These builds only render a relative or localized date. A post id carries
+  // its creation time (snowflake), so read the exact timestamp from there.
+  function snowflakeDate(id) {
+    if (!/^\d{15,20}$/.test(id)) return '';
+    return new Date(Number(BigInt(id) >> 22n) + 1288834974657).toISOString();
+  }
+
+  function unlabeledAuthor(article, identity) {
+    const links = ownNodes(article, 'a[href]')
+      .filter((link) => profileUsername(linkUrl(link)) === identity.username);
+    const name = links.find((link) => cleanText(link, 200) && !cleanText(link, 200).startsWith('@'));
+    // The badge sits next to the name. A reused video's source has its own
+    // badge inside a link to that other post.
+    const badge = ownNodes(article, 'span[role="button"] svg[aria-label]')
+      .some((node) => !node.closest?.('a[href*="/status/"]'));
+    const record = authorRecord(article, identity.username);
+    return {
+      username: identity.username,
+      display_name: cleanText(name, 200).split('\n')[0],
+      url: xUrl(`https://x.com/${identity.username}`),
+      followers: record ? record.followers : null,
+      verified: name ? badge || !!(record && record.verified) : null,
+    };
+  }
+
+  function unlabeledMetrics(article) {
+    const buttons = ownNodes(article, 'button[aria-label]').map((node) => node.getAttribute('aria-label'));
+    const totals = ownNodes(article, '[role="group"][aria-label]').map((node) => node.getAttribute('aria-label'));
+    const read = (noun) => {
+      const pattern = new RegExp(`(?:^|,\\s*)([\\d.,]*\\d\\s*[KMB]?)\\s+${noun}\\b`, 'i');
+      const found = [...totals, ...buttons].map((label) => label.match(pattern)).find(Boolean);
+      return found ? metric(found[1]) : null;
+    };
+    const views = read('views?');
+    const analytics = ownNodes(article, 'a[href$="/analytics"]')[0];
+    return {
+      replies: read('repl(?:y|ies)'),
+      reposts: read('reposts?'),
+      likes: read('likes?'),
+      bookmarks: read('bookmarks?'),
+      views: views === null && analytics
+        ? metric(`${analytics.getAttribute('aria-label') || ''} ${cleanText(analytics, 120)}`) : views,
+    };
+  }
+
+  function videoPoster(article, video) {
+    for (let node = video.parentElement; node && node !== article; node = node.parentElement) {
+      const image = node.querySelector('img[src*="pbs.twimg.com"]:not([src*="profile_images"])');
+      if (image) return image.currentSrc || image.src || '';
+    }
+    return '';
   }
 
   function articleIdentity(article) {
     if (!article) return null;
+    if (unlabeled(article)) return unlabeledIdentity(article);
     const links = Array.from(article.querySelectorAll('a[href*="/status/"]'));
     const timed = links.find((link) => link.querySelector('time[datetime]'));
     return statusIdentity((timed || links[0]) && ((timed || links[0]).href || (timed || links[0]).getAttribute('href')));
@@ -359,12 +463,17 @@
       seen.add(key);
       output.push({ type, url: url || '', poster_url: poster || '', alt: cleanText(alt || '', 2000) });
     }
-    for (const image of article.querySelectorAll('[data-testid="tweetPhoto"] img[src]')) {
+    const plain = unlabeled(article);
+    const images = plain
+      ? ownNodes(article, 'a[href*="/photo/"] img[src]')
+      : article.querySelectorAll('[data-testid="tweetPhoto"] img[src]');
+    for (const image of images) {
       append('image', image.currentSrc || image.src || '', '', image.alt || image.getAttribute('alt'));
     }
-    for (const video of article.querySelectorAll('video')) {
+    for (const video of plain ? ownNodes(article, 'video') : article.querySelectorAll('video')) {
       const source = video.querySelector && video.querySelector('source[src]');
-      append('video', video.currentSrc || video.src || source && source.src || '', video.poster || '', '');
+      append('video', video.currentSrc || video.src || source && source.src || '',
+        video.poster || plain && videoPoster(article, video) || '', '');
     }
     return output.slice(0, 20);
   }
@@ -372,6 +481,21 @@
   function parseTweet(article, position) {
     const identity = articleIdentity(article);
     if (!identity) return null;
+    if (unlabeled(article)) {
+      return {
+        ok: true,
+        id: identity.id,
+        url: xUrl(`https://x.com/${identity.username}/status/${identity.id}`),
+        author: unlabeledAuthor(article, identity),
+        text: cleanText(ownNodes(article, '[dir="auto"][lang]')[0], 30000),
+        published_at: snowflakeDate(identity.id),
+        media: parseMedia(article),
+        metrics: unlabeledMetrics(article),
+        is_reply: replyTargets(article).length > 0,
+        quoted_post: cleanText(quotedCard(article), 10000),
+        position: Number(position || 0),
+      };
+    }
     const textNode = article.querySelector('[data-testid="tweetText"]');
     const time = article.querySelector('a[href*="/status/"] time[datetime]') || article.querySelector('time[datetime]');
     const quote = article.querySelector('[data-testid="quoteTweet"]');
@@ -929,7 +1053,9 @@
     // Readiness must be proven by the visible author DOM. parseAuthor also
     // accepts the status URL as a best-effort list fallback, which is not
     // sufficient evidence that a just-opened post has hydrated.
-    const author = authorProfile || authorHandle && authorHandle[1].toLowerCase() || '';
+    // Without labels, the identity itself comes from the visible author link.
+    const author = authorProfile || authorHandle && authorHandle[1].toLowerCase()
+      || article && unlabeled(article) && articleIdentity(article)?.username || '';
     const publishedAt = cleanText(detail && detail.published_at || '', 200);
     const hasContent = !!cleanText(detail && detail.text || '', 12000)
       || (Array.isArray(detail && detail.media) && detail.media.length > 0);
@@ -960,6 +1086,9 @@
     const article = activePostArticle();
     if (!article) return { ok: false, status: state.status === 'ready' ? 'unhydrated' : state.status, id: active.id, url: xUrl(location.href), page_state: state };
     const result = parseTweet(article, 1);
+    // An open reply has no label in newer builds: the posts it answers are
+    // rendered above it instead.
+    if (result && unlabeled(article) && tweetArticles()[0] !== article) result.is_reply = true;
     return { ...result, status: 'post', page_state: state };
   }
 
